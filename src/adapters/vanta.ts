@@ -34,6 +34,8 @@ export const manifest: AdapterManifest = {
     { path: '/v1/vendors', docUrl: 'https://developer.vanta.com/reference/getvendors' },
     { path: '/v1/risk-scenarios', docUrl: 'https://developer.vanta.com/reference/getriskscenarios' },
     { path: '/v1/people', docUrl: 'https://developer.vanta.com/reference/getpeople' },
+    // Group names, so a person's groups export as names rather than Vanta's opaque ids.
+    { path: '/v1/groups', docUrl: 'https://developer.vanta.com/api-reference/groups/list-groups' },
     { path: '/v1/policies', docUrl: 'https://developer.vanta.com/reference/getpolicies' },
     // Evidence documents and their uploaded files. The /media endpoint returns the
     // raw bytes on api.vanta.com (already allowlisted), so evidence travels with
@@ -119,12 +121,22 @@ export const vantaAdapter: Adapter = {
     ).access_token;
     if (!token) throw new Error('Vanta returned no access token — check the client id and secret.');
 
-    const [vendors, risks, people, policies] = await Promise.all([
+    const [vendors, risks, people, policies, groups] = await Promise.all([
       listAll<any>(http, token, '/v1/vendors'),
       listAll<any>(http, token, '/v1/risk-scenarios'),
       listAll<any>(http, token, '/v1/people'),
       listAll<any>(http, token, '/v1/policies'),
+      // Best effort: without names a person exports with no groups, never with raw ids.
+      listAll<any>(http, token, '/v1/groups').catch((e: unknown) => {
+        console.warn(`Vanta groups could not be read, so people export without groups: ${String(e)}`);
+        return [] as any[];
+      }),
     ]);
+    const groupNames = new Map<string, string>();
+    for (const g of groups) {
+      const name = typeof g?.name === 'string' ? g.name.trim() : '';
+      if (g?.id != null && name) groupNames.set(String(g.id), name);
+    }
 
     const authHeader = { Authorization: `Bearer ${token}` };
 
@@ -154,7 +166,7 @@ export const vantaAdapter: Adapter = {
     return {
       vendors: vendors.map(mapVendor),
       risks: risks.map(mapRisk),
-      people: people.map(mapPerson),
+      people: people.map((p) => mapPerson(p, groupNames)),
       policies: mappedPolicies,
       files: [...policyDocs.files, ...evidenceDocs.files],
     };
@@ -269,7 +281,12 @@ function mapRisk(r: any): BundleRisk {
   };
 }
 
-function mapPerson(p: any): BundlePerson {
+/**
+ * Vanta's person carries `groupIds`, opaque ids. Each is resolved to the group's name
+ * from /v1/groups; an id with no known name is dropped, since an id is not something
+ * a person can pick from a list.
+ */
+function mapPerson(p: any, groupNames: ReadonlyMap<string, string>): BundlePerson {
   const display =
     p.name?.display || [p.name?.first, p.name?.last].filter(Boolean).join(' ') || p.emailAddress;
   return {
@@ -279,7 +296,9 @@ function mapPerson(p: any): BundlePerson {
     jobTitle: p.employment?.jobTitle ?? null,
     department: null,
     active: !(p.employment?.endDate || p.leaveInfo),
-    groups: Array.isArray(p.groupIds) ? p.groupIds : [],
+    groups: Array.isArray(p.groupIds)
+      ? [...new Set(p.groupIds.map((id: unknown) => groupNames.get(String(id))).filter(Boolean) as string[])]
+      : [],
     raw: p,
   };
 }

@@ -68,3 +68,43 @@ test('vanta: a scored risk keeps its scores, clamped and rounded to 1-5', async 
   assert.equal(r.residualLikelihood, 5);
   assert.equal(r.residualImpact, 3);
 });
+
+function stubPeopleHttp(people: unknown[], groups: unknown[] | Error): GuardedHttp {
+  return {
+    async postToken<T>(): Promise<T> {
+      return { access_token: 'tok' } as T;
+    },
+    async getJson<T>(url: string): Promise<T> {
+      const path = new URL(url).pathname;
+      if (path === '/v1/groups' && groups instanceof Error) throw groups;
+      const data = path === '/v1/people' ? people : path === '/v1/groups' ? groups : [];
+      return { results: { data, pageInfo: { hasNextPage: false } } } as T;
+    },
+    async getBinary(): Promise<never> {
+      throw new Error('no binary in these fixtures');
+    },
+  } as unknown as GuardedHttp;
+}
+
+test('vanta: a person exports group names, not Vanta group ids', async () => {
+  const out = await vantaAdapter.export(
+    CREDS,
+    stubPeopleHttp(
+      [{ id: 'p1', emailAddress: 'a@x.com', groupIds: ['674d77b74bf70643711282e9', 'g2', 'g2', 'unknown'] }],
+      [
+        { id: '674d77b74bf70643711282e9', name: 'Engineering' },
+        { id: 'g2', name: ' Finance ' },
+      ],
+    ),
+  );
+  assert.deepEqual(out.people[0].groups, ['Engineering', 'Finance']);
+});
+
+test('vanta: when groups cannot be read, people export with no groups, never ids', async () => {
+  const out = await vantaAdapter.export(
+    CREDS,
+    stubPeopleHttp([{ id: 'p1', emailAddress: 'a@x.com', groupIds: ['674d77b74bf70643711282e9'] }], new Error('403')),
+  );
+  assert.deepEqual(out.people[0].groups, []);
+  assert.equal(out.people.length, 1);
+});

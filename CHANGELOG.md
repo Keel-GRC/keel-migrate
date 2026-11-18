@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Vanta: a person's groups now export as group names, read from `/v1/groups`. Before,
+  they exported as Vanta's internal group ids, so anyone picking a group in the
+  importing tool saw a list of ids. An id with no matching group is dropped. When the
+  groups list cannot be read, people export with no groups rather than with ids.
+
 ## 0.1.1
 
 ### Fixed
