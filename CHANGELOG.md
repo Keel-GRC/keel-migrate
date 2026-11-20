@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Changed
+
+- The copyright holder in LICENSE is now NorthStar Systems & Operations, LLC, which owns
+  Keel from 2026-11-18.
+
 ### Fixed
 
 - Vanta: a person's groups now export as group names, read from `/v1/groups`. Before,
