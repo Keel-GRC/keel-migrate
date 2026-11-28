@@ -44,9 +44,9 @@ jobs:
           REF_TYPE: ${{ github.event.ref_type }}
         run: |
           set -euo pipefail
-          # Until the secret exists (cutover, 2026-11-28) this warns instead of failing, so it
-          # does not turn every PR red. Once the mirror is verified, change this to exit 1.
-          [ -n "$GITLAB_MIRROR_TOKEN" ] || { echo "::warning::GITLAB_MIRROR_TOKEN is not set; GitLab not updated"; exit 0; }
+          # Verified 2026-11-28. A missing token now fails the run: a silent skip would let the
+          # disaster-recovery copy fall behind without anyone noticing.
+          [ -n "$GITLAB_MIRROR_TOKEN" ] || { echo "::error::GITLAB_MIRROR_TOKEN is not set; GitLab not updated"; exit 1; }
           git remote add gitlab "https://oauth2:${GITLAB_MIRROR_TOKEN}@${GITLAB_REPO}"
           case "$EVENT" in
             delete)
