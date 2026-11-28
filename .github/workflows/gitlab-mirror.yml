@@ -1,0 +1,63 @@
+name: GitLab mirror
+
+# D1289: GitHub is primary; gitlab.com/ChrisBrock/keel-migrate is the disaster-recovery copy.
+# GitLab's own pull mirroring is a paid feature, so GitHub pushes instead: every branch or tag
+# push here is pushed to GitLab, and a deleted branch is deleted there.
+#
+# Never forced. A branch that moved on GitLab by itself fails this job instead of being
+# overwritten, so nothing on GitLab is lost silently. If it fails: look at what is on GitLab,
+# bring it into GitHub with a PR, and re-run.
+#
+# Needs the GITLAB_MIRROR_TOKEN repository secret: a GitLab personal access token with
+# scope write_repository. On GitLab, main's
+# protection must allow Maintainers to push (Settings > Repository > Protected branches).
+
+on:
+  push:
+    branches: ['**']
+    tags: ['**']
+  delete:
+  workflow_dispatch: {}
+
+concurrency:
+  group: gitlab-mirror
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GITLAB_REPO: gitlab.com/ChrisBrock/keel-migrate.git
+      GITLAB_MIRROR_TOKEN: ${{ secrets.GITLAB_MIRROR_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Push to GitLab
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.event.ref }}
+          REF_TYPE: ${{ github.event.ref_type }}
+        run: |
+          set -euo pipefail
+          # Until the secret exists (cutover, 2026-11-28) this warns instead of failing, so it
+          # does not turn every PR red. Once the mirror is verified, change this to exit 1.
+          [ -n "$GITLAB_MIRROR_TOKEN" ] || { echo "::warning::GITLAB_MIRROR_TOKEN is not set; GitLab not updated"; exit 0; }
+          git remote add gitlab "https://oauth2:${GITLAB_MIRROR_TOKEN}@${GITLAB_REPO}"
+          case "$EVENT" in
+            delete)
+              if [ "$REF_TYPE" = tag ]; then target="refs/tags/$REF"; else target="refs/heads/$REF"; fi
+              git push gitlab ":$target" || echo "already gone on GitLab: $target"
+              ;;
+            push)
+              git push gitlab "${GITHUB_SHA}:${REF}"
+              ;;
+            *)
+              # Manual run: every branch and tag, no deletions.
+              git push gitlab 'refs/remotes/origin/*:refs/heads/*' --tags
+              ;;
+          esac
