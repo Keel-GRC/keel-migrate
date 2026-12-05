@@ -4,7 +4,7 @@
 
 ### Changed
 
-- The copyright holder in LICENSE is now NorthStar Systems & Operations, LLC, which owns
+- The copyright holder in LICENSE is now NorthStar Systems and Operations, LLC, which owns
   Keel from 2026-11-18.
 
 ### Fixed
