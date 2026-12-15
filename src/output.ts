@@ -39,7 +39,6 @@ import {
   readFileSync,
   renameSync,
   rmSync,
-  rmdirSync,
   statSync,
   writeSync,
 } from 'node:fs';
@@ -85,7 +84,7 @@ export function suggestFreshDir(outDir: string, now: Date = new Date()): string 
 
 /**
  * Throw OutputDirOccupied when `outDir` cannot take a fresh run: it exists and is
- * a non-directory or a non-empty directory. A missing or empty directory is fine.
+ * a non-directory or a non-empty directory. Windows requires a missing directory.
  * Reads only; call it before any network or disk work so a refusal costs nothing.
  */
 export function assertDestinationFree(outDir: string): void {
@@ -98,6 +97,9 @@ export function assertDestinationFree(outDir: string): void {
   }
   if (!st.isDirectory()) throw new OutputDirOccupied(outDir, 'not-a-directory');
   if (readdirSync(outDir).length > 0) throw new OutputDirOccupied(outDir, 'not-empty');
+  if (process.platform === 'win32') {
+    throw new Error('Windows requires a new output directory. Choose a fresh path with --out.');
+  }
 }
 
 export interface WrittenFile {
@@ -215,28 +217,29 @@ function verifyStaged(
   if (present.join('\n') !== expected.join('\n')) {
     throw new Error(`Output check failed: staged files [${present.join(', ')}] do not match the run.`);
   }
-  const loose = new Map<string, Buffer>();
   for (const b of bundles) {
     const data = readFileSync(join(stagingDir, b.name));
     if (data.length !== b.bytes || sha256(data) !== b.sha256) {
       throw new Error(`Output check failed: ${b.name} on disk differs from what was written.`);
     }
-    loose.set(b.name, data);
   }
   if (!archive) return;
   const zipBytes = readFileSync(join(stagingDir, archive.name));
   if (sha256(zipBytes) !== archive.sha256) {
     throw new Error(`Output check failed: ${archive.name} on disk differs from what was written.`);
   }
-  const entries = readZipEntries(zipBytes);
-  if (entries.map((e) => e.name).join('\n') !== bundles.map((b) => b.name).join('\n')) {
-    throw new Error(`Output check failed: ${archive.name} does not list exactly this run's bundle files.`);
-  }
-  for (const e of entries) {
-    if (!e.data.equals(loose.get(e.name)!)) {
+  // Compare one inflated entry at a time against the verified loose-file digest.
+  let index = 0;
+  for (const e of readZipEntries(zipBytes)) {
+    const expectedEntry = bundles[index++];
+    if (!expectedEntry || expectedEntry.name !== e.name) {
+      throw new Error(`Output check failed: unexpected archive entry ${e.name}.`);
+    }
+    if (sha256(e.data) !== expectedEntry.sha256) {
       throw new Error(`Output check failed: ${e.name} inside ${archive.name} differs from the loose file.`);
     }
   }
+  if (index !== bundles.length) throw new Error('Output check failed: missing archive entries.');
 }
 
 /**
@@ -244,31 +247,31 @@ function verifyStaged(
  * OutputDirOccupied, leaving `outDir` untouched and removing the staging
  * directory, if `outDir` has become non-empty since the run started.
  */
-export function publishStaged(outDir: string, staged: StagedExport): ExportResult {
+export function publishStaged(
+  outDir: string,
+  staged: StagedExport,
+  rename: typeof renameSync = renameSync,
+): ExportResult {
   const target = resolve(outDir);
   try {
-    try {
-      renameSync(staged.stagingDir, target);
-    } catch (e) {
-      const code = (e as NodeJS.ErrnoException).code;
-      if (code !== 'EEXIST' && code !== 'ENOTEMPTY' && code !== 'EPERM' && code !== 'EISDIR') throw e;
-      // POSIX renames over an empty directory; Windows refuses. Either way, an
-      // existing directory is only replaced if it is still empty: rmdir fails on
-      // a non-empty directory, so another run's files can never be removed here.
-      try {
-        rmdirSync(target);
-      } catch {
-        throw new OutputDirOccupied(outDir, 'taken-by-another-run');
-      }
-      try {
-        renameSync(staged.stagingDir, target);
-      } catch {
-        throw new OutputDirOccupied(outDir, 'taken-by-another-run');
-      }
-    }
-  } catch (e) {
+    // Never remove a caller-owned directory to emulate atomic replacement.
+    rename(staged.stagingDir, target);
+  } catch (error) {
     rmSync(staged.stagingDir, { recursive: true, force: true });
-    throw e;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOTEMPTY' || code === 'EEXIST') {
+      throw new OutputDirOccupied(outDir, 'taken-by-another-run');
+    }
+    if (code === 'EPERM' && process.platform === 'win32') {
+      let occupied = false;
+      try {
+        occupied = readdirSync(target).length > 0;
+      } catch {
+        // Preserve the original rename error when the destination cannot be read.
+      }
+      if (occupied) throw new OutputDirOccupied(outDir, 'taken-by-another-run');
+    }
+    throw error;
   }
   return {
     outDir: target,
@@ -305,7 +308,7 @@ function sha256(buf: Buffer): string {
  * header and checking size and CRC-32. Throws on anything malformed. Reads only
  * the profile ZipBuilder writes (deflate, no ZIP64, no data descriptors).
  */
-export function readZipEntries(buf: Buffer): { name: string; data: Buffer }[] {
+export function* readZipEntries(buf: Buffer): Generator<{ name: string; data: Buffer }> {
   const bad = (why: string): never => {
     throw new Error(`Output check failed: archive is malformed (${why}).`);
   };
@@ -319,7 +322,6 @@ export function readZipEntries(buf: Buffer): { name: string; data: Buffer }[] {
   if (eocd < 0) bad('no end-of-central-directory record');
   const count = buf.readUInt16LE(eocd + 10);
   let p = buf.readUInt32LE(eocd + 16);
-  const out: { name: string; data: Buffer }[] = [];
   for (let i = 0; i < count; i++) {
     if (p + 46 > buf.length || buf.readUInt32LE(p) !== 0x02014b50) bad('central header');
     const method = buf.readUInt16LE(p + 10);
@@ -345,8 +347,7 @@ export function readZipEntries(buf: Buffer): { name: string; data: Buffer }[] {
     }
     if (data.length !== usize) bad(`${name} size`);
     if (crc32(data) !== crc) bad(`${name} CRC-32`);
-    out.push({ name, data });
+    yield { name, data };
     p += 46 + nameLen + extraLen + commentLen;
   }
-  return out;
 }

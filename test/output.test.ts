@@ -161,6 +161,11 @@ test('a missing or empty destination is accepted; missing parents are created', 
 
   const empty = join(parent, 'empty');
   mkdirSync(empty);
+  if (!POSIX) {
+    assert.throws(() => writeExport(empty, synthShards(1, 1, 1024), { writeArchive: true }), /Windows requires/);
+    assert.deepEqual(ls(empty), []);
+    return;
+  }
   writeExport(empty, synthShards(1, 1, 1024), { writeArchive: true });
   assert.deepEqual(ls(empty), [ARCHIVE_FILE_NAME, 'migration-bundle.json']);
   assert.deepEqual(stagingLeftIn(parent), []);
@@ -308,7 +313,7 @@ test('two concurrent processes writing to one destination: exactly one succeeds,
       .map((n) => JSON.parse(readFileSync(join(out, n), 'utf8')).source),
   );
   assert.equal(sources.size, 1, 'all bundle files come from the same run');
-  const zipNames = readZipEntries(readFileSync(join(out, ARCHIVE_FILE_NAME))).map((e) => e.name);
+  const zipNames = [...readZipEntries(readFileSync(join(out, ARCHIVE_FILE_NAME)))].map((e) => e.name);
   assert.deepEqual([...zipNames].sort(), ls(out).filter((n) => n.endsWith('.json')));
   assert.deepEqual(stagingLeftIn(parent), []);
 });
@@ -347,7 +352,7 @@ test('published files are the same bytes and shape importers already read', (t) 
   });
 
   // Archive: lists exactly the loose files, in shard order, byte-identical.
-  const entries = readZipEntries(readFileSync(res.archive!.path));
+  const entries = [...readZipEntries(readFileSync(res.archive!.path))];
   assert.deepEqual(entries.map((e) => e.name), shards.map((_, i) => shardFileName(i + 1)));
   for (const e of entries) assert.ok(e.data.equals(readFileSync(join(out, e.name))));
 });
@@ -371,10 +376,10 @@ test('the archive reader rejects a corrupted archive', () => {
     const nameEnd = 30 + 'migration-bundle.json'.length;
     const corrupt = Buffer.from(bytes);
     corrupt[nameEnd + 20]! ^= 0xff; // a byte inside the first entry's compressed data
-    assert.throws(() => readZipEntries(corrupt), /malformed/);
+    assert.throws(() => [...readZipEntries(corrupt)], /malformed/);
     const renamed = Buffer.from(bytes);
     renamed[35]! ^= 0x01; // a byte of the first entry's local file name
-    assert.throws(() => readZipEntries(renamed), /malformed/);
+    assert.throws(() => [...readZipEntries(renamed)], /malformed/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -411,4 +416,33 @@ test('CLI refuses an occupied --out before anything else, with guidance and exit
   assert.doesNotMatch(stderr, /environment variables/);
   assert.deepEqual(ls(out), ['sentinel.txt']);
   assert.equal(readFileSync(join(out, 'sentinel.txt'), 'utf8'), 'keep');
+});
+
+test('failed rename preserves an existing empty destination and the original error', (t) => {
+  const parent = scratch(t);
+  const out = join(parent, 'existing');
+  mkdirSync(out);
+  const ino = statSync(out).ino;
+  const staged = stageExport(out, synthShards(1, 1, 8), { writeArchive: false });
+  const denied = Object.assign(new Error('rename denied'), { code: 'EPERM' });
+  let attempts = 0;
+  assert.throws(() => publishStaged(out, staged, () => {
+    attempts++;
+    throw denied;
+  }), (error) => error === denied);
+  assert.equal(attempts, 1);
+  assert.equal(statSync(out).ino, ino);
+  assert.deepEqual(ls(out), []);
+  assert.deepEqual(stagingLeftIn(parent), []);
+});
+
+test('many shards verify with and without a ZIP', (t) => {
+  const parent = scratch(t);
+  const shards = synthShards(80, 8, 12);
+  assert.equal(shards.length, 80);
+  for (const writeArchive of [true, false]) {
+    const result = writeExport(join(parent, String(writeArchive)), shards, { writeArchive });
+    assert.equal(result.bundles.length, shards.length);
+    assert.equal(Boolean(result.archive), writeArchive);
+  }
 });

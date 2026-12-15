@@ -32,7 +32,8 @@ Usage:
 Options:
   --source          Source platform to export from. Available: ${Object.keys(adapters).join(', ')}
   --out             Output directory for the bundle (default: ./keel-migrate-out).
-                    Must not exist yet, or be empty: each run gets its own
+                    Choose a new path (required on Windows) or an empty directory
+                    on POSIX systems. Each run gets its own
                     directory, and an occupied one is refused before anything
                     is fetched or written. Created owner-only (0700, files 0600)
                     where the OS supports it.

@@ -100,7 +100,9 @@ Either writes `./out/migration-bundle.json`. A large export additionally writes
 
 ## Output directory: one run per directory
 
-`--out` (default `./keel-migrate-out`) must not exist yet, or must be empty. Each
+`--out` (default `./keel-migrate-out`) must not exist yet, or must be empty on POSIX systems.
+On Windows, choose a path that does not exist yet. The CLI never removes an
+existing directory to work around a failed rename. Each
 export gets its own directory so every file in it comes from the same run.
 
 - **An occupied directory is refused before anything happens.** If `--out` already
