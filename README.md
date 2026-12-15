@@ -98,6 +98,50 @@ Either writes `./out/migration-bundle.json`. A large export additionally writes
 `keel-migration-bundle.zip` containing all of them — see
 [Large exports](#large-exports-sharding-and-the-single-archive).
 
+## Output directory: one run per directory
+
+`--out` (default `./keel-migrate-out`) must not exist yet, or must be empty. Each
+export gets its own directory so every file in it comes from the same run.
+
+- **An occupied directory is refused before anything happens.** If `--out` already
+  holds any file (an earlier export, or anything else), the tool exits with status
+  1 before reading credentials, contacting the source or writing anything, and
+  suggests a fresh path, for example:
+
+  ```
+  Error: /home/me/out already contains files.
+  keel-migrate writes each export to its own empty directory so the bundle files
+  in it always come from one run. Nothing was written or changed.
+  Choose a fresh output directory, for example:
+    --out /home/me/out-20261215T045700Z
+  ```
+
+  Nothing is overwritten or deleted. To repeat an export, pick a new directory, or
+  move or delete the old one yourself.
+- **All or nothing.** Files are written to a hidden
+  `.keel-migrate-staging-*` directory beside `--out`, the archive is re-read and
+  checked entry by entry against the loose `.json` files, and only then is the
+  staging directory renamed to `--out`. If a write fails or the check finds a
+  difference, the staging directory is removed, `--out` is left as it was, and the
+  tool exits with status 1 without printing `Done.`. If the process is killed
+  outright (e.g. `kill -9`, power loss) a `.keel-migrate-staging-*` directory may be
+  left beside `--out`; it is never a complete export and is safe to delete.
+- **Simultaneous runs.** If two runs target the same `--out`, the first to finish
+  wins; the other exits with status 1 and its files are discarded. The two never
+  mix.
+- **Owner-private.** On Linux and macOS the output directory is created `0700` and
+  every file `0600`. On Windows, POSIX modes don't apply and the directory takes
+  the parent folder's permissions.
+- **Exact paths on success.** `Done.` lists the absolute path of every file
+  written and ends with `Output directory: <absolute path>`.
+
+Compatibility: before this change, `--out` could point at an existing directory
+and a re-run overwrote the files with matching names. Any extra shards and the
+zip from an earlier, larger run stayed, so the directory could mix two runs.
+Scripts that re-run into the same directory now get exit status 1 and must pass
+a new `--out` (for example one including a timestamp). The bundle format, file
+names and archive layout are unchanged.
+
 ## What it exports (v1)
 
 | Record  | Fields (neutral) |

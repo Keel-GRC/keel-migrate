@@ -8,13 +8,12 @@
  * (for Vanta: VANTA_CLIENT_ID, VANTA_CLIENT_SECRET) and are never written to disk
  * or transmitted anywhere except the source's own official API. Read-only.
  */
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { GuardedHttp } from './http.js';
 import { resolvePolicy } from './adapter.js';
-import { makeBundle, shardBundle, shardFileName, ARCHIVE_FILE_NAME } from './bundle.js';
-import { ZipBuilder } from './archive.js';
+import { makeBundle, shardBundle, ARCHIVE_FILE_NAME } from './bundle.js';
+import { assertDestinationFree, writeExport, type ExportResult } from './output.js';
 import { adapters } from './registry.js';
 
 const VERSION = '0.1.0';
@@ -32,7 +31,11 @@ Usage:
 
 Options:
   --source          Source platform to export from. Available: ${Object.keys(adapters).join(', ')}
-  --out             Output directory for the bundle (default: ./keel-migrate-out)
+  --out             Output directory for the bundle (default: ./keel-migrate-out).
+                    Must not exist yet, or be empty: each run gets its own
+                    directory, and an occupied one is refused before anything
+                    is fetched or written. Created owner-only (0700, files 0600)
+                    where the OS supports it.
   --max-bundle-mb   Per-file size cap in MB (default: 10). A large export is split
                     into multiple importable bundle files under this size; nothing
                     is dropped. The default is sized to import cleanly through a
@@ -77,6 +80,16 @@ async function main(): Promise<void> {
   const adapter = adapters[sourceName];
   if (!adapter) fail(`Unknown source "${sourceName}". Available: ${Object.keys(adapters).join(', ')}`);
 
+  // Refuse an occupied destination before reading credentials, contacting the
+  // source or writing anything. See src/output.ts for why a run never shares a
+  // directory with an earlier one.
+  const outDir = values.out || './keel-migrate-out';
+  try {
+    assertDestinationFree(outDir);
+  } catch (e) {
+    fail(e instanceof Error ? e.message : String(e));
+  }
+
   const creds: Record<string, string> = {};
   const missing: string[] = [];
   for (const name of adapter.manifest.credentialEnv) {
@@ -86,7 +99,6 @@ async function main(): Promise<void> {
   }
   if (missing.length) fail(`Set these environment variables first: ${missing.join(', ')}`);
 
-  const outDir = values.out || './keel-migrate-out';
   const http = new GuardedHttp(resolvePolicy(adapter.manifest, process.env));
 
   // Per-shard size cap for inlined document bytes. Each output file is kept under
@@ -132,51 +144,29 @@ async function main(): Promise<void> {
   //    for a single-file export (useful when a destination only takes archives).
   const writeArchive = values.archive === true || (multi && values['no-archive'] !== true);
 
-  mkdirSync(outDir, { recursive: true });
-  // Deflate each shard as it is written so only the compressed copy is retained;
-  // the JSON string is released before the next shard is serialized. A bundle is
-  // mostly base64 of already-compressed documents, so the retained bytes are
-  // roughly the size of the underlying files rather than of the JSON.
-  const zip = writeArchive ? new ZipBuilder(new Date(bundle.exportedAt)) : null;
-  const written: { path: string; sizeMb: string; files: number }[] = [];
-  for (let i = 0; i < shards.length; i++) {
-    const name = shardFileName(i + 1);
-    const outPath = join(outDir, name);
-    let serialized: string;
-    try {
-      serialized = JSON.stringify(shards[i], null, 2);
-    } catch {
-      fail(
-        'A shard was too large to write as a single JSON file (it exceeded the runtime string ' +
-          'limit). Re-run with a smaller --max-bundle-mb.',
-      );
-    }
-    writeFileSync(outPath, serialized);
-    if (zip) zip.add(name, Buffer.from(serialized, 'utf8'));
-    written.push({
-      path: outPath,
-      sizeMb: (Buffer.byteLength(serialized) / (1024 * 1024)).toFixed(1),
-      files: shards[i]!.counts.files,
+  // Written to a private staging directory, verified (the archive is re-read and
+  // matched against the loose files), then moved into place in one rename. A run
+  // that fails at any point leaves the destination as it found it.
+  let result: ExportResult;
+  try {
+    result = writeExport(outDir, shards, {
+      writeArchive,
+      modifiedAt: new Date(bundle.exportedAt),
     });
+  } catch (e) {
+    fail(
+      `${e instanceof Error ? e.message : String(e)}\n` +
+        `The export was NOT written. ${resolve(outDir)} was left as it was.`,
+    );
   }
 
-  let archivePath: string | null = null;
-  let archiveMb = '0.0';
-  if (zip) {
-    archivePath = join(outDir, ARCHIVE_FILE_NAME);
-    let bytes: Buffer;
-    try {
-      bytes = zip.finish();
-    } catch (e) {
-      fail(e instanceof Error ? e.message : String(e));
-    }
-    writeFileSync(archivePath, bytes);
-    archiveMb = (bytes.length / (1024 * 1024)).toFixed(1);
-  }
-
-  const fileList = written.map((w) => `  ${w.path} (${w.sizeMb} MB, ${w.files} files)`).join('\n');
+  const mb = (bytes: number) => (bytes / (1024 * 1024)).toFixed(1);
+  const written = result.bundles;
+  const archivePath = result.archive?.path ?? null;
+  const archiveMb = result.archive ? mb(result.archive.bytes) : '0.0';
+  const fileList = written.map((w) => `  ${w.path} (${mb(w.bytes)} MB, ${w.files} files)`).join('\n');
   console.log(
-    `\nDone. Wrote ${written.length} bundle file${multi ? 's' : ''}:\n${fileList}\n` +
+    `\nDone. Wrote ${written.length} bundle file${multi ? 's' : ''} to ${result.outDir}:\n${fileList}\n` +
       (archivePath ? `\n  ${archivePath} (${archiveMb} MB, all ${written.length} of the above)\n` : '') +
       `\n  vendors:  ${bundle.counts.vendors}\n` +
       `  risks:    ${bundle.counts.risks}\n` +
@@ -194,7 +184,8 @@ async function main(): Promise<void> {
               `order (re-runs are idempotent).\n`
             : `Import EACH file into your destination (any order; re-runs are idempotent).\n`)
         : '') +
-      `Import into your destination — in Keel: Admin → Data & migration → Import.`,
+      `Import into your destination — in Keel: Admin → Data & migration → Import.\n` +
+      `\nOutput directory: ${result.outDir}`,
   );
 }
 
