@@ -4,6 +4,18 @@
 
 ### Changed
 
+- `export` now refuses an `--out` directory that already contains files, before
+  reading credentials, contacting the source or writing anything, and suggests a
+  fresh directory. Before, a re-run overwrote files with the same names and left
+  any extra shards and the zip from an earlier run, so one directory could mix two
+  exports. **Scripts that re-run into the same directory must now pass a new
+  `--out`.** Bundle format, file names and archive layout are unchanged.
+- `export` writes to a staging directory beside `--out`, checks the archive
+  against the loose `.json` files, then renames it into place. A failed or
+  interrupted run leaves `--out` as it was and does not print `Done.`. Of two runs
+  targeting one directory at the same time, one succeeds and the other fails.
+- Output is owner-private where POSIX modes apply: directory `0700`, files `0600`.
+- On success the CLI prints absolute paths and ends with `Output directory: …`.
 - The copyright holder in LICENSE is now NorthStar Systems and Operations, LLC, which owns
   Keel from 2026-11-18.
 
